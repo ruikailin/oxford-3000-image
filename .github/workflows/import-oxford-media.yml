@@ -1,0 +1,71 @@
+name: Import verified Oxford media
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/import-oxford-media.yml']
+permissions:
+  contents: write
+concurrency:
+  group: oxford-media-import
+  cancel-in-progress: false
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download pinned public source snapshot
+        run: |
+          curl --fail --location --retry 3 --max-time 900 'https://codeload.github.com/ruikailin/oxford-3000-private/zip/e66fe5d4b2299d4753efdab23c3b488e1f19d43d' -o "$RUNNER_TEMP/oxford-source.zip"
+      - name: Copy exact approved media and verify Git object hashes
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, json, zipfile, pathlib, hashlib, urllib.request, collections
+          repo = os.environ['GITHUB_REPOSITORY']
+          kind = {'ruikailin/oxford-3000-image':'image','ruikailin/oxford-3000-audio':'audio'}[repo]
+          source='e66fe5d4b2299d4753efdab23c3b488e1f19d43d'
+          expected={'image':(4418,397598176),'audio':(23625,310115784)}[kind]
+          with urllib.request.urlopen(urllib.request.Request('https://api.github.com/repos/ruikailin/oxford-3000-private/git/trees/76344fdd10e6ff0f54025ce71eb300e01d452fd9?recursive=1',headers={'User-Agent':'Oxford-media-migration','Accept':'application/vnd.github+json'}),timeout=90) as r:
+              tree=json.load(r)
+          assert not tree['truncated'] and tree['sha']=='76344fdd10e6ff0f54025ce71eb300e01d452fd9'
+          bypath={e['path']:e for e in tree['tree'] if e['type']=='blob'}
+          with zipfile.ZipFile(pathlib.Path(os.environ['RUNNER_TEMP'])/'oxford-source.zip') as z:
+              prefix='oxford-3000-private-'+source+'/'
+              rows=json.loads(z.read(prefix+'data/words.json'))
+              ids={r['id'] for r in rows if r['ready'] and 4<=r['length']<=6}
+              assert len(ids)==1515
+              suffixes={'image':{'.png','.webp','.jpg','.jpeg','.svg','.gif','.avif'},'audio':{'.mp3','.wav','.ogg','.m4a','.aac','.flac','.opus'}}[kind]
+              directory={'image':'illustrations','audio':'audio'}[kind]
+              selected=[]
+              for path,e in bypath.items():
+                  p=pathlib.PurePosixPath(path)
+                  bits=p.parts
+                  if len(bits)<5 or bits[0]!='words' or bits[2] not in ids or bits[3]!=directory or p.suffix.lower() not in suffixes: continue
+                  assert not p.is_absolute() and '..' not in bits
+                  data=z.read(prefix+path)
+                  sha=hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()
+                  assert len(data)==e['size'] and sha==e['sha'],path
+                  dest=pathlib.Path(path)
+                  if dest.exists(): assert dest.read_bytes()==data,path
+                  else:
+                      dest.parent.mkdir(parents=True,exist_ok=True)
+                      dest.write_bytes(data)
+                  selected.append({'path':path,'sha':sha,'size':len(data)})
+              assert len({e['path'].split('/')[2] for e in selected})==len(ids)
+              assert (len(selected),sum(e['size'] for e in selected))==expected
+          selected.sort(key=lambda e:e['path'])
+          pathlib.Path('media-manifest.json').write_text(json.dumps({'source_commit':source,'kind':kind,'count':len(selected),'bytes':sum(e['size'] for e in selected),'files':selected},separators=(',',':'))+'\n')
+          pathlib.Path('.nojekyll').touch()
+          print(kind,expected,'all hashes match')
+          PY
+      - name: Commit only the verified companion files
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add words media-manifest.json .nojekyll
+          if ! git diff --cached --quiet; then
+            git commit -m 'Import byte-identical media for 1,515 approved vocabulary entries'
+            git push origin HEAD:main
+          fi
